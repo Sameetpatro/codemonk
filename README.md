@@ -4,6 +4,8 @@ A conversation-scoped multi-source AI analyst built with **FastAPI**, **LangGrap
 
 Users can load the **VoltKart sample bundle** (6 relational CSV tables + 8 policy/business documents) in one click or upload custom `.csv`, `.pdf`, `.docx`, and `.txt` files, ask SQL, RAG, Hybrid, or Web-augmented questions, inspect inline citations, generate interactive charts, and export conversations to PDF.
 
+**Explainer Video:** https://drive.google.com/file/d/1QsCGT1xJaP83h-vozWffn2EWxa9rLze3/view?usp=sharing
+
 ---
 
 ## 1. Setup and Run Steps (Clone to Working App)
