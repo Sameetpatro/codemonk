@@ -1,0 +1,70 @@
+@import "tailwindcss";
+
+/* Modern Web Guidance: modal scroll containment without locking html/body overflow */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  background: rgb(15 23 42 / 0.45);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Modern Web Guidance: accessible responsive table scroll regions */
+.table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(420px, 65vh);
+  container-type: inline-size;
+  border-radius: 0.5rem;
+  border: 1px solid rgb(226 232 240);
+}
+
+.table-wrapper:focus-visible {
+  outline: 2px solid rgb(37 99 235);
+  outline-offset: 2px;
+}
+
+.table-wrapper table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.875rem;
+}
+
+.table-wrapper thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background-color: rgb(248 250 252);
+}
+
+.table-wrapper th,
+.table-wrapper td {
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid rgb(226 232 240);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.table-wrapper th {
+  font-weight: 600;
+  color: rgb(51 65 85);
+}
+
+/* Modern Web Guidance: form validation feedback after interaction */
+input:user-invalid,
+textarea:user-invalid {
+  border-color: rgb(220 38 38);
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: 2px solid rgb(37 99 235);
+  outline-offset: 2px;
+}

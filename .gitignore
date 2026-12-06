@@ -1,0 +1,21 @@
+# Environment & secrets
+.env
+*.env
+!.env.example
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+
+# Frontend
+node_modules/
+dist/
+frontend/test-results/
+frontend/playwright-report/
+
+# OS / IDE
+.DS_Store
