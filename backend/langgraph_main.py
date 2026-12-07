@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from citations import (
     AnswerGenerator,
+    GeminiDecisionClient,
     GeminiLLMClient,
     collect_and_normalize_evidence,
     load_bounded_context,
@@ -31,6 +32,7 @@ from ingestion import GeminiEmbeddingProvider
 from models import (
     AgentRun,
     ChartArtifact,
+    ChartPlanHint,
     ChatMessageCreate,
     ChatTurnResponse,
     Conversation,
@@ -94,8 +96,129 @@ class GeminiPlannerLLM:
         "}"
     )
 
-    def __init__(self, llm_client: GeminiLLMClient) -> None:
+    def __init__(
+        self,
+        llm_client: GeminiLLMClient,
+        decision_client: GeminiDecisionClient | None = None,
+    ) -> None:
         self._llm = llm_client
+        self._decision_client = decision_client
+
+    @staticmethod
+    def _decision_bool(answers: dict[str, Any], key: str, default: bool = False) -> bool:
+        val = (answers.get(key) or {}).get("value")
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.strip().lower() in {"true", "yes", "1"}
+        return default
+
+    async def _plan_with_decision_model(
+        self,
+        user_question: str,
+        has_datasets: bool,
+        has_documents: bool,
+        web_search_enabled: bool,
+        conversation_context: dict[str, Any],
+    ) -> ExecutionPlan | None:
+        assert self._decision_client is not None
+        input_payload = json.dumps(
+            {
+                "question": user_question,
+                "available_sources": {
+                    "has_datasets": has_datasets,
+                    "has_documents": has_documents,
+                    "web_search_enabled": web_search_enabled,
+                },
+                "recent_context": conversation_context,
+            }
+        )
+        questions: dict[str, dict[str, Any]] = {
+            "bypass_sources": {
+                "type": "noul",
+                "instructions": "Should this question bypass all data sources (e.g. a greeting, meta-question, or general chitchat that needs no SQL, documents, or web search)?",
+            },
+            "use_sql": {
+                "type": "noul",
+                "instructions": "Does answering this question require querying structured tables/CSVs (numbers, counts, totals, rankings, filtering) AND is has_datasets true?",
+            },
+            "use_document": {
+                "type": "noul",
+                "instructions": "Does answering this question require searching uploaded documents (PDFs/DOCXs/TXTs, policies, rules, notices, terms) AND is has_documents true?",
+            },
+            "use_web": {
+                "type": "noul",
+                "instructions": "Does answering this question require external/public or live web information AND is web_search_enabled true?",
+            },
+            "dependency_mode": {
+                "type": "choice",
+                "options": ["parallel", "sql_then_document", "document_then_sql"],
+                "instructions": "If both SQL and document tasks are needed, should they run in parallel, or does one depend on the other's output?",
+            },
+            "chart_required": {
+                "type": "noul",
+                "instructions": "Did the user ask for a chart, plot, graph, or visualization?",
+            },
+            "chart_type": {
+                "type": "choice",
+                "options": ["none", "bar", "line", "pie", "scatter"],
+                "instructions": "If a chart is requested, pick the best chart type ('line' for over-time/monthly/quarterly/daily trends unless bar/pie is explicitly requested; 'none' if no chart is needed).",
+            },
+            "needs_context_rewrite": {
+                "type": "noul",
+                "instructions": "Does the question contain an unresolved pronoun or implicit follow-up reference ('their', 'them', 'those', 'that store', 'it', 'same period') whose antecedent is NOT in the question itself and must be rewritten from recent_context?",
+            },
+        }
+        answers = await self._decision_client.decide(input_payload, questions)
+        if self._decision_bool(answers, "needs_context_rewrite"):
+            return None
+
+        bypass = self._decision_bool(answers, "bypass_sources")
+        if bypass:
+            return ExecutionPlan(
+                intent="general_response",
+                bypass_sources=True,
+                tasks=[],
+                web_search=False,
+                chart=ChartPlanHint(required=False, requested_type=None),
+            )
+
+        use_sql = has_datasets and self._decision_bool(answers, "use_sql")
+        use_doc = has_documents and self._decision_bool(answers, "use_document")
+        use_web = web_search_enabled and self._decision_bool(answers, "use_web")
+        dep_mode = str((answers.get("dependency_mode") or {}).get("value") or "parallel")
+
+        tasks: list[PlannerTask] = []
+        sql_id = "t1" if use_sql else None
+        doc_id = f"t{len(tasks) + 2}" if (use_sql and use_doc) else ("t1" if use_doc else None)
+
+        if use_sql and sql_id:
+            deps = [doc_id] if (use_doc and doc_id and dep_mode == "document_then_sql") else []
+            tasks.append(PlannerTask(task_id=sql_id, source="sql", objective=user_question, depends_on=deps))
+        if use_doc and doc_id:
+            deps = [sql_id] if (use_sql and sql_id and dep_mode == "sql_then_document") else []
+            tasks.append(PlannerTask(task_id=doc_id, source="document", objective=user_question, depends_on=deps))
+        if use_web:
+            tasks.append(
+                PlannerTask(
+                    task_id=f"t{len(tasks) + 1}",
+                    source="web",
+                    objective=user_question,
+                    depends_on=[],
+                )
+            )
+
+        chart_req = self._decision_bool(answers, "chart_required")
+        raw_chart_type = str((answers.get("chart_type") or {}).get("value") or "none").lower()
+        chart_type = raw_chart_type if (chart_req and raw_chart_type in {"bar", "line", "pie", "scatter"}) else None
+
+        return ExecutionPlan(
+            intent="multi_source_query" if len(tasks) > 1 else (f"{tasks[0].source}_query" if tasks else "direct_answer"),
+            bypass_sources=not tasks,
+            tasks=tasks,
+            web_search=use_web,
+            chart=ChartPlanHint(required=chart_req, requested_type=chart_type),  # type: ignore[arg-type]
+        )
 
     async def plan(
         self,
@@ -105,6 +228,21 @@ class GeminiPlannerLLM:
         web_search_enabled: bool,
         conversation_context: dict[str, Any],
     ) -> ExecutionPlan:
+        if self._decision_client is not None:
+            try:
+                decided_plan = await self._plan_with_decision_model(
+                    user_question=user_question,
+                    has_datasets=has_datasets,
+                    has_documents=has_documents,
+                    web_search_enabled=web_search_enabled,
+                    conversation_context=conversation_context,
+                )
+                if decided_plan is not None:
+                    return decided_plan
+            except Exception:
+                # Fall back to generative planner if Decisions API fails or is unavailable
+                pass
+
         user_prompt = json.dumps(
             {
                 "question": user_question,
@@ -865,6 +1003,8 @@ def build_orchestrator(
     key = (
         id(session_factory),
         settings.gemini_model,
+        settings.decision_model,
+        settings.use_decision_planner,
         settings.embedding_model,
         settings.gemini_api_key,
         settings.restricted_sql_database_url,
@@ -874,13 +1014,18 @@ def build_orchestrator(
         return cached
 
     llm = GeminiLLMClient.from_settings(settings)
+    decision_client = (
+        GeminiDecisionClient.from_settings(settings)
+        if settings.use_decision_planner
+        else None
+    )
     embeddings = GeminiEmbeddingProvider.from_settings(settings)
     executor = RestrictedSQLExecutor.from_settings(settings)
     orchestrator = LangGraphOrchestrator(
         sql_agent=SQLAgent(llm_client=llm, session_factory=session_factory, executor=executor),
         rag_agent=RAGAgent(session_factory=session_factory, embedding_provider=embeddings, llm_client=llm),
         web_agent=WebAgent(llm_client=llm),
-        planner_llm=GeminiPlannerLLM(llm_client=llm),
+        planner_llm=GeminiPlannerLLM(llm_client=llm, decision_client=decision_client),
         llm_client=llm,
     )
     _ORCHESTRATOR_CACHE[key] = (orchestrator, llm)

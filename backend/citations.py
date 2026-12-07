@@ -181,6 +181,87 @@ class GeminiLLMClient:
         return await self._call_gemini(system_prompt, user_prompt, json_mode=False)
 
 
+class GeminiDecisionClient:
+    """Gemini Decisions API adapter (gemini-decision-1) for structured routing/classification."""
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "gemini-decision-1",
+        max_retries: int = 2,
+    ) -> None:
+        self._api_key = api_key
+        self._model = model
+        self._max_retries = max_retries
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> "GeminiDecisionClient":
+        if not settings.gemini_api_key:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="GEMINI_API_KEY is not configured",
+            )
+        return cls(
+            api_key=settings.gemini_api_key,
+            model=settings.decision_model,
+        )
+
+    async def decide(
+        self,
+        input_text: str,
+        questions: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Evaluate closed-set routing/classification questions via Gemini Decisions API."""
+        url = "https://generativelanguage.googleapis.com/v1beta/decisions:create"
+        payload = {
+            "model": self._model,
+            "input": input_text,
+            "questions": questions,
+        }
+
+        last_err: Exception | None = None
+        client = get_shared_http_client(45.0)
+        with ls_trace(
+            name=f"gemini:{self._model}",
+            run_type="llm",
+            inputs={"input": input_text[:4000], "questions": list(questions.keys())},
+            metadata={"ls_provider": "google_genai", "ls_model_name": self._model},
+        ) as ls_run:
+            for attempt in range(self._max_retries + 1):
+                try:
+                    resp = await client.post(
+                        url, params={"key": self._api_key}, json=payload
+                    )
+                    if resp.status_code in {429, 500, 502, 503, 504} and attempt < self._max_retries:
+                        await asyncio.sleep(0.5 * (2**attempt))
+                        continue
+                    if resp.status_code >= 400:
+                        raise RuntimeError(
+                            f"Decision provider returned HTTP {resp.status_code}"
+                        )
+                    body = resp.json()
+                    answers = body.get("answers")
+                    if not isinstance(answers, dict):
+                        raise RuntimeError("Decision provider returned no answers")
+                    ls_run.set(outputs={"answers": answers})
+                    acc = _TURN_USAGE_CTX.get()
+                    if acc is not None:
+                        acc["llm_calls"] += 1
+                    return answers
+                except httpx.RequestError as exc:
+                    last_err = exc
+                    if attempt < self._max_retries:
+                        await asyncio.sleep(0.5 * (2**attempt))
+                        continue
+                    safe_err = redact_secrets(str(exc)) or "Decision network request failed"
+                    ls_run.end(error=safe_err)
+                    raise RuntimeError("Decision network request failed") from exc
+                except Exception as exc:
+                    ls_run.end(error=redact_secrets(str(exc)))
+                    raise
+            raise RuntimeError(f"Decision call failed: {last_err}")
+
+
 # =============================================================================
 # Evidence Collection, Normalization & Persistence
 # =============================================================================

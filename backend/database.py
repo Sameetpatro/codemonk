@@ -69,6 +69,8 @@ class Settings(BaseSettings):
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-flash-lite-latest"
+    decision_model: str = "gemini-decision-1"
+    use_decision_planner: bool = True
     embedding_model: str = "gemini-embedding-001"
     embedding_dimension: int = 768
     embedding_batch_size: int = 32
